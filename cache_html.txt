@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang=en>
+
+<head>
+    <meta charset=UTF-8>
+    <meta name=viewport
+        content="width=device-width,user-scalable=no,initial-scale=1,maximum-scale=1,minimum-scale=1,viewport-fit=cover">
+    <meta name=format-detection content="email=no">
+    <meta name=format-detection content="telephone=no">
+    <title>æ¸¯è¡F10</title>
+    <link rel="shortcut icon" type="image/x-icon" href="https://g1.dfcfw.com/g1/special/favicon_shortcut.ico">
+    <script type="text/javascript" charset="UTF-8">
+        function getUrlParameter(name){
+            var query = window.location.search.substring(1);
+                var vars = query.split("&");
+                for (var i = 0; i < vars.length; i++) {
+                    var param = vars[i].split("=");
+                    if (param[0] == name) { return param[1]; }
+                }
+                return '';
+        }
+        var type = getUrlParameter("type").toLowerCase();
+        var color = getUrlParameter("color").toLowerCase();
+        type = (type == 'web')?'web':'soft';
+        color = (type == 'web' || color=='w')?'w':'b';
+
+        var isChoice = getUrlParameter('ischoice');
+        isChoice = isChoice == 1;
+        var emtj_appKey = '';
+        if(isChoice){
+            emtj_appKey = !!window.windowexternal?'800':'mx_web';
+
+            document.getElementsByTagName("html")[0].classList.add('choice');
+            var cssNode = document.createElement('link');
+            cssNode.setAttribute('href','.././static/choice/index.css');
+            cssNode.setAttribute('rel','stylesheet');
+            document.getElementsByTagName("head")[0].appendChild(cssNode);
+        }
+
+        try {
+            var emtj_isUpload = 1;
+            var emtj_pageId = 113301310291;
+            var emtj_startTime = new Date().getTime();
+            var emtj_logSet = "1100000000";
+            var emtj_sampleRate = 1;
+            var emtj_otherinfo = { 'LocModuleKey': 'gg', 'Terminal': type=='web'?'WEB':'PC' };
+        } catch (err) { }
+    </script>
+    <script type="text/javascript" src="https://bdstatics.eastmoney.com/web/prd/bigdata_tracker_top.js" charset="UTF-8"></script>
+<link href=".././static/css/home\index\index.css?v=7e2840432d11b46b78e8" rel="stylesheet"><script type="text/javascript" src="../static/script/home\index\index.js?v=7e2840432d11b46b78e8"></script></head>
+
+<body>
+    <script>
+        var IeMsg = '<div class="notSupport">å½åç«ç¹æå¡å·²ç»ä¸æ¯æä½çæ¬æµè§å¨(IE7,IE8),è¯·åçº§ä½ çæµè§å¨ï¼</div>';
+        var flag = true;
+        if (navigator.userAgent.indexOf("MSIE") > 0) {
+            if (navigator.userAgent.indexOf("MSIE 6.0") > 0) {
+                flag = false;
+            }
+            if (navigator.userAgent.indexOf("MSIE 7.0") > 0) {
+                flag = false;
+            }
+            if (navigator.userAgent.indexOf("MSIE 8.0") > 0) {
+                flag = false;
+            }
+            if (navigator.userAgent.indexOf("MSIE 9.0") > 0) {
+                //alert("ie9");
+            }
+        } else {
+            //flag = false;
+        }
+        if (!flag) {
+            var html = document.getElementsByTagName("html")[0]
+            var body = document.getElementsByTagName("body")[0];
+
+            if(color=='w'){
+                html.className = "skinw";
+            }else{
+                html.className = "skinb";
+            }
+            body.innerHTML = IeMsg;
+        }
+
+    </script>
+    <div class="container">
+        <div id="webHeader"></div>
+        <div id="title">
+            <div class="head_top"></div>
+        </div>
+        <div id="app"></div>
+        <div id="bottom"></div>
+    </div>
+    <script type="text/javascript">
+        // urlå±è½
+        var hiddenUrls = [];
+        function empblist2020(data) {
+            if (data == null || data.dataList == null || data.dataList.length == 0)
+                return;
+
+            hiddenUrls = data.dataList;
+
+            var url = window.location.href.toLowerCase().replace('https', 'http');
+            var temp = null;
+            if(hiddenUrls&&hiddenUrls.length>0){
+                for (var i = 0; i < hiddenUrls.length; i++) {
+                    temp = hiddenUrls[i];
+                    if (temp != null && temp.toLowerCase().replace('https', 'http') == url) {
+                        document.getElementById('app').innerHTML = '<div class="hiddendata"></div>';
+                        break;
+                    }
+                }
+            }
+        }
+    </script>
+    <script type="text/javascript" src="https://emres.dfcfw.com/60/empblist.js?callback=empblist2020"></script>
+    <script type="text/javascript" src="https://bdstatics.eastmoney.com/web/prd/jump_tracker.js" charset="UTF-8"></script>
+</body>
+
+</html>
