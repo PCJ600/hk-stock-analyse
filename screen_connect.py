@@ -427,6 +427,59 @@ INTEREST_NAMES = (
 )
 
 
+def fetch_listing(code):
+    path = CACHE / "listing" / f"{code}.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8")).get("date")
+    rows = dc_rows(
+        "RPT_HKF10_INFO_ORGPROFILE",
+        "SECUCODE,LISTING_DATE",
+        f'(SECUCODE="{code}.HK")',
+        page_size=1,
+    )
+    date = ymd((rows[0] or {}).get("LISTING_DATE")) if rows else None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"date": date}, ensure_ascii=False), encoding="utf-8")
+    return date
+
+
+def dividend_year_count(raw):
+    years = set()
+    for row in raw.get("dividend") or []:
+        year = str(row.get("YEAR") or "")[:4]
+        if year.isdigit() and parse_dps(row.get("PLAN_EXPLAIN") or ""):
+            years.add(year)
+    return len(years)
+
+
+LENDER_ASSET_NAMES = ("贷款及垫款", "应收融资租赁", "应收保理")
+
+
+def nonbank_lender(industry, rows):
+    """融资租赁、保理这类放贷。银行、保险不按这条剔除。券商没有这些资产科目。"""
+    if industry in ("银行", "保险"):
+        return False
+    assets = None
+    loans = 0.0
+    for row in rows or []:
+        name = row.get("ITEM_NAME") or ""
+        amount = num(row.get("AMOUNT"))
+        if name == "总资产" and amount:
+            assets = amount
+        if amount and amount > 0 and any(key in name for key in LENDER_ASSET_NAMES):
+            loans += amount
+    if not assets or assets <= 0:
+        return False
+    return loans / assets >= 0.30
+
+
+def listed_ten_years(day):
+    if not day:
+        return False
+    y, m, d = (int(x) for x in ASOF.split("-"))
+    return day <= f"{y - 10:04d}-{m:02d}-{d:02d}"
+
+
 def latest_report_day(raw):
     mmdd = fiscal_mmdd(raw.get("equity") or [], raw.get("profile"))
     days = []
@@ -838,6 +891,16 @@ def build(code, quote, raw, rates):
         reasons.append("最近财年净利润高于此前十年合计")
     if dividend_spike:
         reasons.append("最近财年现金分红高于此前十年合计")
+    listing = raw.get("listing_date")
+    div_years = dividend_year_count(raw)
+    if not listing:
+        reasons.append("上市日期缺失")
+    elif not listed_ten_years(listing):
+        reasons.append("上市不满十年")
+    if div_years < 5:
+        reasons.append("现金分红不足五年")
+    if nonbank_lender(industry, raw.get("debt_rows")):
+        reasons.append("非银放贷，不纳入打分池")
 
     return {
         "code": f"{code}.HK",
@@ -860,6 +923,8 @@ def build(code, quote, raw, rates):
         "report": latest_day,
         "currency": currency,
         "max_pb": max_pb,
+        "listing": listing,
+        "div_years": div_years,
         "reasons": reasons,
         "history": history[-10:],
     }
@@ -971,7 +1036,7 @@ def write_xlsx(pool, rejected, book, rates, counts):
         ], s.get("rise"))
 
     drop_head = ["代码", "名称", "行业", "市盈率", "市净率", "股息率%", "三年涨幅%", "股利支付率%", "资产负债率%",
-                 "有息负债率%", "净资产亿港元", "总市值亿港元", "审计机构", "国央企", "剔除原因"]
+                 "有息负债率%", "净资产亿港元", "总市值亿港元", "审计机构", "国央企", "上市日期", "分红年数", "剔除原因"]
     ws = wb.create_sheet("剔除")
     head(ws, drop_head)
     for s in rejected:
@@ -979,6 +1044,7 @@ def write_xlsx(pool, rejected, book, rates, counts):
             s["code"], s["name"], s["industry"], s["pe"], s["pb"], s["yield"], s.get("rise"),
             s.get("payout"), s.get("debt_ratio"), s.get("interest_ratio"),
             yi(s["equity_hkd"]), yi(s["mkt_hkd"]), s["auditor"], "是" if s["soe"] else "",
+            s.get("listing") or "", s.get("div_years") if s.get("div_years") is not None else "",
             "；".join(s["reasons"]),
         ], s.get("rise"))
 
@@ -1002,6 +1068,8 @@ def write_xlsx(pool, rejected, book, rates, counts):
         "市盈率 = 总市值 / 最近一个完整财年的扣非归母净利润。港股没有证监会扣非科目：从归母净利润里减去利润表单独列示的其他收益、公允价值变动、政府补助、资产处置和汇兑损益，再按实际税率和归母占比折算。其他收入里混在一起的补助减不掉。扣非不为正视作亏损",
         "市净率 = 总市值 / (归母权益 - 商誉)。没有商誉科目按 0。过去十年的年末市净率仍用每股净资产",
         "三年涨幅 = (现价 - 三年内最低收盘价) / 最低收盘价，用腾讯未复权日线。达到 100% 剔除。超过 50% 只加粗，不剔除",
+        "上市日取东方财富公司资料。不满十年剔除。现金分红按派息公告的年度计数，少于五个年度剔除",
+        "贷款及垫款、应收融资租赁或应收保理达到总资产 30% 的不进打分池。银行、保险、券商不按这条剔除",
         "资产负债率、有息负债率、股利支付率只作参考，不参与筛选也不打分。三年涨幅写在表里，只有达到 100% 才剔除",
         "资产负债率 = 最近一个完整财年的总负债 / 总资产",
         "有息负债率 = 贷款、债券、租赁负债，以及银行的存款、同业、回购和向央行借款，除以总资产。应付账款和保险合同负债不算",
@@ -1068,6 +1136,9 @@ def write_md(pool, book, rates, counts, scanned, rejected):
         "- 过去最多十个财年里，至少有一个年末市净率大于 1。这一条仍用每股净资产，不含商誉调整",
         "- 最近一个完整财年的归母净利润，不超过此前最多十个财年归母净利润之和；此前合计小于等于 0 的不按这条剔除。现金分红同样处理",
         "- 现价相对三年内最低收盘价的涨幅低于 100%。超过 50% 的留在表里，涨幅加粗",
+        "- 上市满十年。数据日往前推十年，上市日晚于这一天的剔除",
+        "- 至少有五个年度派过现金股息。同一年多次派息只算一年。可选择以股代息、但方案里写了现金金额的，算有分红记录",
+        "- 贷款及垫款、应收融资租赁或应收保理达到总资产 30% 的不进打分池。银行、保险不按这条剔除。券商资产负债表上没有这几项，也保留",
         "",
         "国央企看最新一期股东：持股不低于 15%、并且不是中央结算代理人的名称里，出现国务院、国资委、财政部、中央汇金、中投、社保基金、人民政府、财政厅局，或央企集团、城投交投港务这类地方国有主体。",
         "",
@@ -1151,6 +1222,7 @@ def main():
             day = latest_report_day(raw)
             raw["debt_rows"] = fetch_debt(code, day)
             raw["income_rows"] = fetch_income(code, day)
+            raw["listing_date"] = fetch_listing(code)
         return raw
 
     raws = {}
