@@ -982,9 +982,17 @@ def fmt(value, digits=2):
     return f"{value:.{digits}f}"
 
 
-def pct(value):
-    text = fmt(value)
+def pct(value, digits=2):
+    text = fmt(value, digits)
     return f"{text}%" if text else ""
+
+
+def apply_formats(ws, formats):
+    for col, code in formats.items():
+        for row in range(2, ws.max_row + 1):
+            cell = ws.cell(row, col)
+            if isinstance(cell.value, (int, float)):
+                cell.number_format = code
 
 
 def write_xlsx(pool, rejected, book, rates, counts):
@@ -1021,6 +1029,7 @@ def write_xlsx(pool, rejected, book, rates, counts):
                 s["auditor"], "是" if s["soe"] else "", s["holder"], s["pb_score"], s["pe_score"],
                 s["yield_score"], s["score"], round(100 / BOOK_SIZE, 2), s["report"], s["max_pb"],
             ], s.get("rise"))
+    apply_formats(ws, {6: "0.00", 7: "0.00", 9: "0.0", 10: "0.0", 11: "0.0", 12: "0.0", 13: "0.0", 14: "0.0", 24: "0.00"})
 
     pool_head = ["序号", "代码", "名称", "行业", "股价", "市盈率", "市净率", "股息率%", "三年涨幅%", "股利支付率%",
                  "资产负债率%", "有息负债率%", "净资产亿港元", "总市值亿港元", "审计机构", "国央企",
@@ -1036,6 +1045,7 @@ def write_xlsx(pool, rejected, book, rates, counts):
             s["auditor"], "是" if s["soe"] else "", s["pb_score"], s["pe_score"], s["yield_score"],
             s["score"], "是" if s["code"] in bought else "", s.get("skipped") or "", s["report"], s["max_pb"],
         ], s.get("rise"))
+    apply_formats(ws, {6: "0.00", 7: "0.00", 9: "0.0", 10: "0.0", 11: "0.0", 12: "0.0", 13: "0.0", 14: "0.0", 24: "0.00"})
 
     drop_head = ["代码", "名称", "行业", "市盈率", "市净率", "股息率%", "三年涨幅%", "股利支付率%", "资产负债率%",
                  "有息负债率%", "净资产亿港元", "总市值亿港元", "审计机构", "国央企", "上市日期", "分红年数", "剔除原因"]
@@ -1049,6 +1059,7 @@ def write_xlsx(pool, rejected, book, rates, counts):
             s.get("listing") or "", s.get("div_years") if s.get("div_years") is not None else "",
             "；".join(s["reasons"]),
         ], s.get("rise"))
+    apply_formats(ws, {4: "0.00", 5: "0.00", 7: "0.0", 8: "0.0", 9: "0.0", 10: "0.0", 11: "0.0", 12: "0.0"})
 
     ws = wb.create_sheet("十年")
     head(ws, ["代码", "名称", "财年", "年末市净率", "归母净利润", "币种", "现金分红亿港元"])
@@ -1057,6 +1068,7 @@ def write_xlsx(pool, rejected, book, rates, counts):
             profit = h["profit"] / 10**8 if h["profit"] is not None else None
             div = h["dividend_hkd"] / 10**8 if h["dividend_hkd"] else 0
             ws.append([s["code"], s["name"], h["year"], h["pb"], profit, h["currency"], div])
+    apply_formats(ws, {4: "0.00"})
 
     ws = wb.create_sheet("说明")
     lines = [
@@ -1081,6 +1093,7 @@ def write_xlsx(pool, rejected, book, rates, counts):
         "等权前30，同一行业最多6只。打分池少于30只则不买入",
         "下次按同一规则重跑：2027-02-26",
         "blacklist.md 里的代码永久剔除，不进打分池",
+        "表内市盈率、市净率、十年最高市净率和各年年末市净率保留两位小数。三年涨幅、股利支付率、资产负债率、有息负债率、净资产和总市值保留一位小数。打分仍用完整数字",
     ]
     for line in lines:
         ws.append([line])
@@ -1175,11 +1188,11 @@ def write_md(pool, book, rates, counts, scanned, rejected):
         ]
         for i, s in enumerate(book, 1):
             pe = "亏损" if s["pe"] is None or s["pe"] <= 0 else fmt(s["pe"])
-            rise = pct(s.get("rise"))
+            rise = pct(s.get("rise"), 1)
             if s.get("rise") is not None and s["rise"] > 50:
                 rise = f"**{rise}**"
             lines.append(
-                f"| {i} | {s['code']} | {s['name']} | {s['industry']} | {pe} | {fmt(s['pb'])} | {pct(s['yield'])} | {rise} | {pct(s['payout'])} | {pct(s['debt_ratio'])} | {pct(s['interest_ratio'])} | {s['score']} | {100 / BOOK_SIZE:.2f}% |"
+                f"| {i} | {s['code']} | {s['name']} | {s['industry']} | {pe} | {fmt(s['pb'])} | {pct(s['yield'])} | {rise} | {pct(s['payout'], 1)} | {pct(s['debt_ratio'], 1)} | {pct(s['interest_ratio'], 1)} | {s['score']} | {100 / BOOK_SIZE:.2f}% |"
             )
         lines.append("")
         ind_count = {}
