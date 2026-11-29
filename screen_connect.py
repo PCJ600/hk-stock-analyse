@@ -33,10 +33,12 @@ VERIFIED_DIV_FIN_PCT = {
     "02016": 113.55,  # 浙商银行
     "00390": 110.35,  # 中国中铁
     "00564": 278.86,  # 中创智领
+    "06886": 67.02,   # 华泰证券
 }
-# 分析之后先拿出打分池，不是永久黑名单。利润和分红稳住之后可以删掉再重跑。
+# 分析之后先拿出股票池，不是永久黑名单。利润和分红稳住之后可以删掉再重跑。
 MANUAL_OUT = {
     "01999.HK": "利润和分红已明显下降，手动排除",
+    "00392.HK": "公用事业股息和十年现金分红偏低，手动排除",
 }
 
 BIG4 = (
@@ -657,6 +659,13 @@ DIVIDEND_PAID_CODE = "007004"
 SHARE_ISSUE_CODE = "007005"
 CASH_CODES = {OCF_CODE, DIVIDEND_PAID_CODE, SHARE_ISSUE_CODE, *CAPEX_CODES}
 FINANCIAL_INDUSTRIES = ("银行", "保险", "其他金融")
+# 简称里没有「证券」的券商。其他金融里还有期货、金控、租赁，不按这条豁免。
+BROKER_NAMES = {"中国银河", "国联民生", "中金公司", "国泰海通", "国泰君安国际", "申万宏源"}
+
+
+def is_broker(name):
+    text = name or ""
+    return "证券" in text or text in BROKER_NAMES
 
 
 def fetch_cashflow(code):
@@ -1073,14 +1082,14 @@ def build(code, quote, raw, rates):
     if div_years < 5:
         reasons.append("现金分红不足五年")
     if nonbank_lender(industry, raw.get("debt_rows")):
-        reasons.append("非银放贷，不纳入打分池")
+        reasons.append("非银放贷，不纳入股票池")
     if industry == "银行":
-        reasons.append("银行整类暂不纳入打分池")
+        reasons.append("银行整类暂不纳入股票池")
     if gold_related(quote.get("f14"), profile.get("ORG_NAME"), industry):
-        reasons.append("黄金相关，暂不纳入打分池")
+        reasons.append("黄金相关，暂不纳入股票池")
     lot = num(quote.get("lot"))
     if price and lot and price * lot > LOT_MAX_HKD:
-        reasons.append("一手超过2万港元，暂不纳入打分池")
+        reasons.append("一手超过2万港元，暂不纳入股票池")
     ar_ratio = trade_receivable_ratio(industry, raw.get("debt_rows"), raw.get("income_rows"))
     if ar_ratio is not None and ar_ratio >= 0.50:
         reasons.append("应收账款达到年收入50%")
@@ -1088,14 +1097,18 @@ def build(code, quote, raw, rates):
     if industry not in FINANCIAL_INDUSTRIES and fcf_negative:
         reasons.append("连续五年自由现金流为负")
     div_fin_pct = VERIFIED_DIV_FIN_PCT.get(code)
-    if div_fin_pct is not None and div_fin_pct < 100:
+    if (
+        div_fin_pct is not None
+        and div_fin_pct < 100
+        and not is_broker(quote.get("f14"))
+    ):
         reasons.append(f"历史分红融资比{div_fin_pct:.2f}%")
 
     return {
         "code": f"{code}.HK",
         "raw_code": code,
         "name": quote.get("f14") or profile.get("ORG_NAME") or "",
-        "industry": industry,
+        "industry": "证券" if is_broker(quote.get("f14")) else industry,
         "price": price,
         "pe": pe,
         "pb": pb,
@@ -1183,6 +1196,32 @@ def apply_formats(ws, formats):
                 cell.number_format = code
 
 
+# 插件按存进去的数字显示，不认 Excel 的小数格式。打分在写表之前已经完成。
+SHOW_DIGITS = {
+    "股价": 3,
+    "市盈率": 2,
+    "市净率": 2,
+    "股息率%": 2,
+    "三年低点涨幅%": 1,
+    "分红融资比%": 2,
+    "股利支付率%": 1,
+    "资产负债率%": 1,
+    "有息负债率%": 1,
+    "净资产亿港元": 1,
+    "总市值亿港元": 1,
+    "十年最高市净率": 2,
+    "年末市净率": 2,
+    "归母净利润": 2,
+    "现金分红亿港元": 2,
+}
+
+
+def show(value, digits):
+    if not isinstance(value, (int, float)):
+        return value
+    return round(value, digits)
+
+
 def write_xlsx(pool, rejected, book, rates, counts):
     from openpyxl import Workbook
     from openpyxl.styles import Font
@@ -1196,12 +1235,13 @@ def write_xlsx(pool, rejected, book, rates, counts):
             cell.font = bold
 
     def put(ws, titles, values, rise):
-        ws.append(values)
-        if rise is not None and rise > 50 and "三年涨幅%" in titles:
-            ws.cell(ws.max_row, titles.index("三年涨幅%") + 1).font = bold
+        shown = [show(value, SHOW_DIGITS[title]) if title in SHOW_DIGITS else value for title, value in zip(titles, values)]
+        ws.append(shown)
+        if rise is not None and rise > 50 and "三年低点涨幅%" in titles:
+            ws.cell(ws.max_row, titles.index("三年低点涨幅%") + 1).font = bold
 
-    buy_head = ["序号", "代码", "名称", "行业", "股价", "市盈率", "市净率", "股息率%", "三年涨幅%", "分红融资比%", "股利支付率%",
-                "资产负债率%", "有息负债率%", "净资产亿港元", "总市值亿港元", "审计机构", "国央企", "判定股东",
+    buy_head = ["序号", "代码", "名称", "行业", "股价", "市盈率", "市净率", "股息率%", "股利支付率%", "三年低点涨幅%",
+                "资产负债率%", "有息负债率%", "净资产亿港元", "总市值亿港元", "分红融资比%", "审计机构", "国央企", "判定股东",
                 "市净率分", "市盈率分", "股息率分", "总分", "参考仓位%", "报表日", "十年最高市净率"]
     ws = wb.active
     ws.title = "买入名单"
@@ -1212,42 +1252,42 @@ def write_xlsx(pool, rejected, book, rates, counts):
         for i, s in enumerate(book, 1):
             put(ws, buy_head, [
                 i, s["code"], s["name"], s["industry"], s["price"], s["pe"], s["pb"], s["yield"],
-                s.get("rise"), s.get("div_fin_ratio"), s["payout"], s["debt_ratio"], s["interest_ratio"],
-                yi(s["equity_hkd"]), yi(s["mkt_hkd"]),
+                s["payout"], s.get("rise"), s["debt_ratio"], s["interest_ratio"],
+                yi(s["equity_hkd"]), yi(s["mkt_hkd"]), s.get("div_fin_ratio"),
                 s["auditor"], "是" if s["soe"] else "", s["holder"], s["pb_score"], s["pe_score"],
                 s["yield_score"], s["score"], round(100 / BOOK_SIZE, 2), s["report"], s["max_pb"],
             ], s.get("rise"))
-    apply_formats(ws, {6: "0.00", 7: "0.00", 9: "0.0", 10: "0.00", 11: "0.0", 12: "0.0", 13: "0.0", 14: "0.0", 15: "0.0", 25: "0.00"})
+    apply_formats(ws, {6: "0.00", 7: "0.00", 8: "0.00", 9: "0.0", 10: "0.0", 11: "0.0", 12: "0.0", 13: "0.0", 14: "0.0", 15: "0.00", 25: "0.00"})
 
-    pool_head = ["序号", "代码", "名称", "行业", "股价", "市盈率", "市净率", "股息率%", "三年涨幅%", "分红融资比%", "股利支付率%",
-                 "资产负债率%", "有息负债率%", "净资产亿港元", "总市值亿港元", "审计机构", "国央企",
+    pool_head = ["序号", "代码", "名称", "行业", "股价", "市盈率", "市净率", "股息率%", "股利支付率%", "三年低点涨幅%",
+                 "资产负债率%", "有息负债率%", "净资产亿港元", "总市值亿港元", "分红融资比%", "审计机构", "国央企",
                  "市净率分", "市盈率分", "股息率分", "总分", "是否买入", "未入选原因", "报表日", "十年最高市净率"]
-    ws = wb.create_sheet("打分池")
+    ws = wb.create_sheet("股票池")
     head(ws, pool_head)
     bought = {s["code"] for s in book} if len(pool) >= BOOK_SIZE else set()
     for i, s in enumerate(pool, 1):
         put(ws, pool_head, [
             i, s["code"], s["name"], s["industry"], s["price"], s["pe"], s["pb"], s["yield"],
-            s.get("rise"), s.get("div_fin_ratio"), s["payout"], s["debt_ratio"], s["interest_ratio"],
-            yi(s["equity_hkd"]), yi(s["mkt_hkd"]),
+            s["payout"], s.get("rise"), s["debt_ratio"], s["interest_ratio"],
+            yi(s["equity_hkd"]), yi(s["mkt_hkd"]), s.get("div_fin_ratio"),
             s["auditor"], "是" if s["soe"] else "", s["pb_score"], s["pe_score"], s["yield_score"],
             s["score"], "是" if s["code"] in bought else "", s.get("skipped") or "", s["report"], s["max_pb"],
         ], s.get("rise"))
-    apply_formats(ws, {6: "0.00", 7: "0.00", 9: "0.0", 10: "0.00", 11: "0.0", 12: "0.0", 13: "0.0", 14: "0.0", 15: "0.0", 25: "0.00"})
+    apply_formats(ws, {6: "0.00", 7: "0.00", 8: "0.00", 9: "0.0", 10: "0.0", 11: "0.0", 12: "0.0", 13: "0.0", 14: "0.0", 15: "0.00", 25: "0.00"})
 
-    drop_head = ["代码", "名称", "行业", "市盈率", "市净率", "股息率%", "三年涨幅%", "分红融资比%", "股利支付率%", "资产负债率%",
-                 "有息负债率%", "净资产亿港元", "总市值亿港元", "审计机构", "国央企", "上市日期", "分红年数", "剔除原因"]
+    drop_head = ["代码", "名称", "行业", "市盈率", "市净率", "股息率%", "股利支付率%", "三年低点涨幅%", "资产负债率%",
+                 "有息负债率%", "净资产亿港元", "总市值亿港元", "分红融资比%", "审计机构", "国央企", "上市日期", "分红年数", "剔除原因"]
     ws = wb.create_sheet("剔除")
     head(ws, drop_head)
     for s in rejected:
         put(ws, drop_head, [
-            s["code"], s["name"], s["industry"], s["pe"], s["pb"], s["yield"], s.get("rise"),
-            s.get("div_fin_ratio"), s.get("payout"), s.get("debt_ratio"), s.get("interest_ratio"),
-            yi(s["equity_hkd"]), yi(s["mkt_hkd"]), s["auditor"], "是" if s["soe"] else "",
+            s["code"], s["name"], s["industry"], s["pe"], s["pb"], s["yield"], s.get("payout"), s.get("rise"),
+            s.get("debt_ratio"), s.get("interest_ratio"),
+            yi(s["equity_hkd"]), yi(s["mkt_hkd"]), s.get("div_fin_ratio"), s["auditor"], "是" if s["soe"] else "",
             s.get("listing") or "", s.get("div_years") if s.get("div_years") is not None else "",
             "；".join(s["reasons"]),
         ], s.get("rise"))
-    apply_formats(ws, {4: "0.00", 5: "0.00", 7: "0.0", 8: "0.00", 9: "0.0", 10: "0.0", 11: "0.0", 12: "0.0", 13: "0.0"})
+    apply_formats(ws, {4: "0.00", 5: "0.00", 6: "0.00", 7: "0.0", 8: "0.0", 9: "0.0", 10: "0.0", 11: "0.0", 12: "0.0", 13: "0.00"})
 
     ws = wb.create_sheet("十年")
     head(ws, ["代码", "名称", "财年", "年末市净率", "归母净利润", "币种", "现金分红亿港元"])
@@ -1255,7 +1295,9 @@ def write_xlsx(pool, rejected, book, rates, counts):
         for h in s["history"]:
             profit = h["profit"] / 10**8 if h["profit"] is not None else None
             div = h["dividend_hkd"] / 10**8 if h["dividend_hkd"] else 0
-            ws.append([s["code"], s["name"], h["year"], h["pb"], profit, h["currency"], div])
+            ws.append([
+                s["code"], s["name"], h["year"], show(h["pb"], 2), show(profit, 2), h["currency"], show(div, 2),
+            ])
     apply_formats(ws, {4: "0.00"})
 
     ws = wb.create_sheet("说明")
@@ -1269,26 +1311,26 @@ def write_xlsx(pool, rejected, book, rates, counts):
         "国央企：最新股东里，持股不低于15%、且不是中央结算代理人的名称，命中政府机构或央企集团",
         "市盈率 = 总市值 / 最近一个完整财年的扣非归母净利润。港股没有证监会扣非科目：从归母净利润里减去利润表单独列示的其他收益、公允价值变动、政府补助、资产处置和汇兑损益，再按实际税率和归母占比折算。其他收入里混在一起的补助减不掉。扣非不为正视作亏损",
         "市净率 = 总市值 / (归母权益 - 商誉)。没有商誉科目按 0。过去十年的年末市净率仍用每股净资产",
-        "三年涨幅 = (现价 - 三年内最低收盘价) / 最低收盘价，用腾讯未复权日线。达到 100% 剔除。超过 50% 只加粗，不剔除",
+        "三年低点涨幅 = (现价 - 三年内最低收盘价) / 该低点，用腾讯未复权日线。达到 100% 剔除。超过 50% 只加粗，不剔除",
         "上市日取东方财富公司资料。不满十年剔除。现金分红按派息公告的年度计数，少于五个年度剔除",
-        "贷款及垫款、应收融资租赁或应收保理达到总资产 30% 的不进打分池。银行、保险、券商不按这条剔除",
-        "行业为银行的整类暂不进打分池。券商和保险保留。这不是永久否决，判断银行调整到位后拿掉这条再重跑",
+        "贷款及垫款、应收融资租赁或应收保理达到总资产 30% 的不进股票池。银行、保险、券商不按这条剔除",
+        "行业为银行的整类暂不进股票池。券商和保险保留。这不是永久否决，判断银行调整到位后拿掉这条再重跑",
         "非金融公司的应收账款达到年收入 50% 的剔除。只算应收账款、贸易应收款和应收票据，流动和非流动相加。合同资产、长期应收、特许经营应收款不算。银行、保险、券商不套这条",
-        "手动排除的代码先不进打分池，不是永久否决。敏华控股因利润和分红已明显下降先排除",
-        "行业为黄金及贵金属，或名称含黄金、珠宝、六福的，这个阶段整类不进打分池。金价波动大，而且已经另有黄金仓位。周大福创建是综合企业，名称里没有这几个词，不按这条剔除。这不是永久否决",
-        "每手股数取腾讯行情。数据日收盘价乘每手股数超过 2 万港元的，这个阶段不进打分池。可投资金约 100 万港元，一手超过 2 万先不买。可投资金到 200 万港元再拿掉这条。这不是永久否决",
-        "历史分红融资比在逐只分析时对照公开的募资派现再填，保留两位小数。已实施现金分红合计 / 首发、配股、增发的募资总额。不含借款、发债和可转债。小于 100% 不进打分池。没分析的留空，不按现金流量表逐年相加。这不是永久否决",
-        "自由现金流 = 经营现金净额 − 购建固定资产 − 购建无形资产及其他资产。最近五个完整财年每年都为负的不进打分池。凑不满五年的不按这条剔除。银行、保险、券商豁免。这不是永久否决",
-        "资产负债率、有息负债率、股利支付率只作参考，不参与筛选也不打分。三年涨幅写在表里，只有达到 100% 才剔除",
+        "手动排除的代码先不进股票池，不是永久否决。敏华控股因利润和分红已明显下降先排除。北京控股因公用事业股息和十年现金分红偏低先排除",
+        "行业为黄金及贵金属，或名称含黄金、珠宝、六福的，这个阶段整类不进股票池。金价波动大，而且已经另有黄金仓位。周大福创建是综合企业，名称里没有这几个词，不按这条剔除。这不是永久否决",
+        "每手股数取腾讯行情。数据日收盘价乘每手股数超过 2 万港元的，这个阶段不进股票池。可投资金约 100 万港元，一手超过 2 万先不买。可投资金到 200 万港元再拿掉这条。这不是永久否决",
+        "历史分红融资比在逐只分析时对照公开的募资派现再填，保留两位小数。已实施现金分红合计 / 首发、配股、增发的募资总额。不含借款、发债和可转债。小于 100% 不进股票池。证券业豁免：券商资本靠发行股份补充，破净不等于没有投资价值。没分析的留空，不按现金流量表逐年相加。这不是永久否决",
+        "自由现金流 = 经营现金净额 − 购建固定资产 − 购建无形资产及其他资产。最近五个完整财年每年都为负的不进股票池。凑不满五年的不按这条剔除。银行、保险、券商豁免。这不是永久否决",
+        "资产负债率、有息负债率、股利支付率只作参考，不参与筛选也不打分。三年低点涨幅写在表里，只有达到 100% 才剔除",
         "资产负债率 = 最近一个完整财年的总负债 / 总资产",
         "有息负债率 = 贷款、债券、租赁负债，以及银行的存款、同业、回购和向央行借款，除以总资产。应付账款和保险合同负债不算",
         "股利支付率 = 该财年现金分红 / 归母净利润。利润不为正时留空",
-        "分红融资比只填已经对照公开募资派现的公司，百分数，保留两位小数。没分析的留空。小于 100% 不进打分池。这一列不另打分",
+        "分红融资比只填已经对照公开募资派现的公司，百分数，保留两位小数。没分析的留空。小于 100% 不进股票池。证券业豁免。这一列不另打分",
         "打分只在通过硬条件的股票里进行。亏损公司的市盈率分都等于盈利公司家数",
-        "等权前30，同一行业最多6只。打分池少于30只则不买入",
+        "等权前30，同一行业最多6只。股票池少于30只则不买入",
         "下次按同一规则重跑：2027-02-26",
-        "blacklist.md 里的代码永久剔除，不进打分池",
-        "表内市盈率、市净率、十年最高市净率、分红融资比和各年年末市净率保留两位小数。三年涨幅、股利支付率、资产负债率、有息负债率、净资产和总市值保留一位小数。打分仍用完整数字",
+        "blacklist.md 里的代码永久剔除，不进股票池",
+        "表内市盈率、市净率、十年最高市净率、分红融资比和各年年末市净率保留两位小数。三年低点涨幅、股利支付率、资产负债率、有息负债率、净资产和总市值保留一位小数。打分仍用完整数字",
     ]
     for line in lines:
         ws.append([line])
@@ -1314,17 +1356,17 @@ def blacklist_codes():
 def write_md(pool, book, rates, counts, scanned, rejected):
     invest = len(pool) >= BOOK_SIZE and len(book) == BOOK_SIZE
     if len(pool) < BOOK_SIZE:
-        conclusion = f"打分池只有 {len(pool)} 只，不足 30 只。按这套标准，这个市场现在不值得投资，不组买入名单。"
+        conclusion = f"股票池只有 {len(pool)} 只，不足 30 只。按这套标准，这个市场现在不值得投资，不组买入名单。"
     elif len(book) < BOOK_SIZE:
         conclusion = (
-            f"打分池有 {len(pool)} 只，但行业 20% 上限下只能放入 {len(book)} 只，凑不满 30 只等权。"
+            f"股票池有 {len(pool)} 只，但行业 20% 上限下只能放入 {len(book)} 只，凑不满 30 只等权。"
             "不组买入名单。"
         )
     elif len(pool) == BOOK_SIZE:
-        conclusion = f"打分池刚好 {len(pool)} 只，可以等权买入，没有备选，三个月后无法在池内轮动。"
+        conclusion = f"股票池刚好 {len(pool)} 只，可以等权买入，没有备选，三个月后无法在池内轮动。"
     else:
         conclusion = (
-            f"打分池 {len(pool)} 只，超过 30 只。等权买入得分最低的 30 只，每只 {100 / BOOK_SIZE:.2f}%。"
+            f"股票池 {len(pool)} 只，超过 30 只。等权买入得分最低的 30 只，每只 {100 / BOOK_SIZE:.2f}%。"
             f"其余 {len(pool) - len(book)} 只留在池里，供三个月后轮动。"
         )
     lines = [
@@ -1338,7 +1380,7 @@ def write_md(pool, book, rates, counts, scanned, rejected):
         "",
         "不再使用市盈率不超过 12、负债率不超过 45%、股息率不低于 3%、总市值不低于 100 亿港元。",
         "",
-        "全部同时满足才进打分池：",
+        "全部同时满足才进股票池：",
         "",
         "- 最近一个完整财年的归母权益，按数据日汇率折成港元后不低于 **100 亿港元**",
         "- 审计机构是四大（罗兵咸永道、普华永道、德勤、安永、毕马威，含成员所；联合审计里有一家即可）。国央企不必是四大",
@@ -1349,14 +1391,14 @@ def write_md(pool, book, rates, counts, scanned, rejected):
         "- 现价相对三年内最低收盘价的涨幅低于 100%。超过 50% 的留在表里，涨幅加粗",
         "- 上市满十年。数据日往前推十年，上市日晚于这一天的剔除",
         "- 至少有五个年度派过现金股息。同一年多次派息只算一年。可选择以股代息、但方案里写了现金金额的，算有分红记录",
-        "- 贷款及垫款、应收融资租赁或应收保理达到总资产 30% 的不进打分池。银行、保险不按这条剔除。券商资产负债表上没有这几项，也保留",
-        "- 行业为银行的，这个阶段整类不进打分池。券商和保险仍按其余条件筛选。这不是永久否决，不写入黑名单。人为判断银行股调整到位之后，拿掉这条再重跑",
-        "- 非金融公司的应收账款达到年收入 50% 的不进打分池。只算应收账款、贸易应收款和应收票据。合同资产、长期应收、特许经营应收款不算。银行、保险、券商不套这条",
-        "- 分析后先拿出打分池的公司，写在脚本的手动排除里，不是永久黑名单。敏华控股因中期利润和分红已明显下降，先不进打分池",
-        "- 黄金相关的这个阶段整类不进打分池：行业为黄金及贵金属，或公司名称含黄金、珠宝、六福。金矿和金店都算。金价波动大，而且已经另有黄金仓位。不是永久否决。周大福创建不按这条剔除",
-        "- 数据日收盘价乘每手股数超过 2 万港元的，这个阶段不进打分池。可投资金约 100 万港元。可投资金到 200 万港元再拿掉这条。不是永久否决",
-        "- 历史分红融资比小于 100% 的不进打分池。数字来自逐只分析时对照的公开募资派现：已实施现金分红合计除以首发、配股、增发的募资总额，写成百分数，保留两位小数。不含借款、发债和可转债。没分析的这一列留空，不用现金流量表逐年相加。不是永久否决",
-        "- 最近五个完整财年的自由现金流每年都为负的不进打分池。自由现金流 = 经营现金净额 − 购建固定资产 − 购建无形资产及其他资产。凑不满五年的不按这条剔除。银行、保险、券商豁免。不是永久否决",
+        "- 贷款及垫款、应收融资租赁或应收保理达到总资产 30% 的不进股票池。银行、保险不按这条剔除。券商资产负债表上没有这几项，也保留",
+        "- 行业为银行的，这个阶段整类不进股票池。券商和保险仍按其余条件筛选。这不是永久否决，不写入黑名单。人为判断银行股调整到位之后，拿掉这条再重跑",
+        "- 非金融公司的应收账款达到年收入 50% 的不进股票池。只算应收账款、贸易应收款和应收票据。合同资产、长期应收、特许经营应收款不算。银行、保险、券商不套这条",
+        "- 分析后先拿出股票池的公司，写在脚本的手动排除里，不是永久黑名单。敏华控股因中期利润和分红已明显下降，先不进股票池。北京控股作为公用事业，股息和十年现金分红都偏低，先不进股票池",
+        "- 黄金相关的这个阶段整类不进股票池：行业为黄金及贵金属，或公司名称含黄金、珠宝、六福。金矿和金店都算。金价波动大，而且已经另有黄金仓位。不是永久否决。周大福创建不按这条剔除",
+        "- 数据日收盘价乘每手股数超过 2 万港元的，这个阶段不进股票池。可投资金约 100 万港元。可投资金到 200 万港元再拿掉这条。不是永久否决",
+        "- 历史分红融资比小于 100% 的不进股票池。数字来自逐只分析时对照的公开募资派现：已实施现金分红合计除以首发、配股、增发的募资总额，写成百分数，保留两位小数。不含借款、发债和可转债。证券业豁免，破净的券商不按这条剔除。没分析的这一列留空，不用现金流量表逐年相加。不是永久否决",
+        "- 最近五个完整财年的自由现金流每年都为负的不进股票池。自由现金流 = 经营现金净额 − 购建固定资产 − 购建无形资产及其他资产。凑不满五年的不按这条剔除。银行、保险、券商豁免。不是永久否决",
         "",
         "国央企看最新一期股东：持股不低于 15%、并且不是中央结算代理人的名称里，出现国务院、国资委、财政部、中央汇金、中投、社保基金、人民政府、财政厅局，或央企集团、城投交投港务这类地方国有主体。",
         "",
@@ -1366,7 +1408,7 @@ def write_md(pool, book, rates, counts, scanned, rejected):
         "",
         "市盈率 = 总市值 / 最近一个完整财年的扣非归母净利润。港股利润表没有证监会口径的扣非科目，所以从归母净利润里减去单独列示的其他收益、公允价值变动、政府补助、资产处置和汇兑损益，再按实际税率和归母占比折回。混在其他收入里的补助减不掉。",
         "",
-        "三年涨幅 = (现价 − 三年内最低收盘价) / 最低收盘价，用腾讯未复权日线。达到 100% 的不进打分池。超过 50% 的涨幅在表里加粗。",
+        "三年低点涨幅 = (现价 − 三年内最低收盘价) / 该低点，用腾讯未复权日线。达到 100% 的不进股票池。超过 50% 的在表里加粗。",
         "",
         "资产负债率、有息负债率和股利支付率写在表里供对照，不参与筛选，也不打分。都取最近一个完整财年：资产负债率是总负债除以总资产；有息负债率是贷款、债券、租赁负债，加上银行的存款、同业、回购和向央行借款，再除以总资产。应付账款和保险合同负债不算有息负债。股利支付率是该财年现金分红除以归母净利润，利润不为正时留空。",
         "",
@@ -1384,7 +1426,7 @@ def write_md(pool, book, rates, counts, scanned, rejected):
         lines += [
             f"## {len(book)} 只",
             "",
-            "| 序号 | 代码 | 名称 | 行业 | 市盈率 | 市净率 | 股息率 | 三年涨幅 | 分红融资比 | 股利支付率 | 资产负债率 | 有息负债率 | 总分 | 仓位 |",
+            "| 序号 | 代码 | 名称 | 行业 | 市盈率 | 市净率 | 股息率 | 股利支付率 | 三年低点涨幅 | 资产负债率 | 有息负债率 | 分红融资比 | 总分 | 仓位 |",
             "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         for i, s in enumerate(book, 1):
@@ -1393,7 +1435,7 @@ def write_md(pool, book, rates, counts, scanned, rejected):
             if s.get("rise") is not None and s["rise"] > 50:
                 rise = f"**{rise}**"
             lines.append(
-                f"| {i} | {s['code']} | {s['name']} | {s['industry']} | {pe} | {fmt(s['pb'])} | {pct(s['yield'])} | {rise} | {pct(s.get('div_fin_ratio'))} | {pct(s['payout'], 1)} | {pct(s['debt_ratio'], 1)} | {pct(s['interest_ratio'], 1)} | {s['score']} | {100 / BOOK_SIZE:.2f}% |"
+                f"| {i} | {s['code']} | {s['name']} | {s['industry']} | {pe} | {fmt(s['pb'])} | {pct(s['yield'])} | {pct(s['payout'], 1)} | {rise} | {pct(s['debt_ratio'], 1)} | {pct(s['interest_ratio'], 1)} | {pct(s.get('div_fin_ratio'))} | {s['score']} | {100 / BOOK_SIZE:.2f}% |"
             )
         lines.append("")
         ind_count = {}
