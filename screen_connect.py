@@ -19,6 +19,10 @@ WORKERS = 6
 MIN_EQUITY_HKD = 100 * 10**8
 BOOK_SIZE = 30
 INDUSTRY_CAP = 6  # 30 只等权时，6 只是股票资产的 20%
+# 分析之后先拿出打分池，不是永久黑名单。利润和分红稳住之后可以删掉再重跑。
+MANUAL_OUT = {
+    "01999.HK": "利润和分红已明显下降，手动排除",
+}
 
 BIG4 = (
     "罗兵咸永道",
@@ -473,6 +477,58 @@ def nonbank_lender(industry, rows):
     return loans / assets >= 0.30
 
 
+AR_INCLUDE = ("应收账款", "应收帐款", "贸易应收", "应收票据")
+AR_SKIP = ("长期应收", "合同资产", "合约客户", "特许", "贷款及垫款", "应付票据", "预付", "预缴")
+REVENUE_NAMES = ("营业额", "营业收入", "营运收入")
+
+
+def trade_receivable_ratio(industry, debt_rows, income_rows):
+    """非金融公司的应收账款占年收入。银行、保险、券商不套。"""
+    if industry in ("银行", "保险", "其他金融"):
+        return None
+    revenue = None
+    for name in REVENUE_NAMES:
+        for row in income_rows or []:
+            if row.get("ITEM_NAME") == name:
+                revenue = num(row.get("AMOUNT"))
+                if revenue:
+                    break
+        if revenue:
+            break
+    if not revenue or revenue <= 0:
+        return None
+    hits = []
+    for row in debt_rows or []:
+        name = row.get("ITEM_NAME") or ""
+        amount = num(row.get("AMOUNT"))
+        if not amount or amount <= 0:
+            continue
+        if any(key in name for key in AR_SKIP):
+            continue
+        if any(key in name for key in AR_INCLUDE):
+            hits.append(amount)
+    if len(hits) >= 2:
+        total = sum(hits)
+        kept = []
+        for amount in hits:
+            others = total - amount
+            if others > 0 and abs(amount - others) / others < 0.01:
+                continue
+            kept.append(amount)
+        hits = kept or hits
+    if not hits:
+        return None
+    return sum(hits) / revenue
+
+
+def gold_related(name, org_name, industry):
+    """金矿、金店。名称里的「金」不够，避免金蝶、金风、金茂这类。"""
+    if industry == "黄金及贵金属":
+        return True
+    text = f"{name or ''}{org_name or ''}"
+    return any(key in text for key in ("黄金", "珠宝", "六福"))
+
+
 def listed_ten_years(day):
     if not day:
         return False
@@ -903,6 +959,11 @@ def build(code, quote, raw, rates):
         reasons.append("非银放贷，不纳入打分池")
     if industry == "银行":
         reasons.append("银行整类暂不纳入打分池")
+    if gold_related(quote.get("f14"), profile.get("ORG_NAME"), industry):
+        reasons.append("黄金相关，暂不纳入打分池")
+    ar_ratio = trade_receivable_ratio(industry, raw.get("debt_rows"), raw.get("income_rows"))
+    if ar_ratio is not None and ar_ratio >= 0.50:
+        reasons.append("应收账款达到年收入50%")
 
     return {
         "code": f"{code}.HK",
@@ -1085,6 +1146,9 @@ def write_xlsx(pool, rejected, book, rates, counts):
         "上市日取东方财富公司资料。不满十年剔除。现金分红按派息公告的年度计数，少于五个年度剔除",
         "贷款及垫款、应收融资租赁或应收保理达到总资产 30% 的不进打分池。银行、保险、券商不按这条剔除",
         "行业为银行的整类暂不进打分池。券商和保险保留。这不是永久否决，判断银行调整到位后拿掉这条再重跑",
+        "非金融公司的应收账款达到年收入 50% 的剔除。只算应收账款、贸易应收款和应收票据，流动和非流动相加。合同资产、长期应收、特许经营应收款不算。银行、保险、券商不套这条",
+        "手动排除的代码先不进打分池，不是永久否决。敏华控股因利润和分红已明显下降先排除",
+        "行业为黄金及贵金属，或名称含黄金、珠宝、六福的，这个阶段整类不进打分池。金价波动大，而且已经另有黄金仓位。周大福创建是综合企业，名称里没有这几个词，不按这条剔除。这不是永久否决",
         "资产负债率、有息负债率、股利支付率只作参考，不参与筛选也不打分。三年涨幅写在表里，只有达到 100% 才剔除",
         "资产负债率 = 最近一个完整财年的总负债 / 总资产",
         "有息负债率 = 贷款、债券、租赁负债，以及银行的存款、同业、回购和向央行借款，除以总资产。应付账款和保险合同负债不算",
@@ -1156,6 +1220,9 @@ def write_md(pool, book, rates, counts, scanned, rejected):
         "- 至少有五个年度派过现金股息。同一年多次派息只算一年。可选择以股代息、但方案里写了现金金额的，算有分红记录",
         "- 贷款及垫款、应收融资租赁或应收保理达到总资产 30% 的不进打分池。银行、保险不按这条剔除。券商资产负债表上没有这几项，也保留",
         "- 行业为银行的，这个阶段整类不进打分池。券商和保险仍按其余条件筛选。这不是永久否决，不写入黑名单。人为判断银行股调整到位之后，拿掉这条再重跑",
+        "- 非金融公司的应收账款达到年收入 50% 的不进打分池。只算应收账款、贸易应收款和应收票据。合同资产、长期应收、特许经营应收款不算。银行、保险、券商不套这条",
+        "- 分析后先拿出打分池的公司，写在脚本的手动排除里，不是永久黑名单。敏华控股因中期利润和分红已明显下降，先不进打分池",
+        "- 黄金相关的这个阶段整类不进打分池：行业为黄金及贵金属，或公司名称含黄金、珠宝、六福。金矿和金店都算。金价波动大，而且已经另有黄金仓位。不是永久否决。周大福创建不按这条剔除",
         "",
         "国央企看最新一期股东：持股不低于 15%、并且不是中央结算代理人的名称里，出现国务院、国资委、财政部、中央汇金、中投、社保基金、人民政府、财政厅局，或央企集团、城投交投港务这类地方国有主体。",
         "",
@@ -1284,6 +1351,8 @@ def main():
     for s in built:
         if s["code"] in banned:
             s["reasons"].append("黑名单永久否决")
+        if s["code"] in MANUAL_OUT:
+            s["reasons"].append(MANUAL_OUT[s["code"]])
     pool = [s for s in built if not s["reasons"]]
     rejected = [s for s in built if s["reasons"]] + failed
     rejected.sort(key=lambda s: s["code"])
