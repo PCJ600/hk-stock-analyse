@@ -19,6 +19,8 @@ WORKERS = 6
 MIN_EQUITY_HKD = 100 * 10**8
 BOOK_SIZE = 30
 INDUSTRY_CAP = 6  # 30 只等权时，6 只是股票资产的 20%
+# 可投资金约 100 万港元时，一手超过 2 万就先不买。到 200 万再拿掉这条。
+LOT_MAX_HKD = 20_000
 # 分析之后先拿出打分池，不是永久黑名单。利润和分红稳住之后可以删掉再重跑。
 MANUAL_OUT = {
     "01999.HK": "利润和分红已明显下降，手动排除",
@@ -299,9 +301,50 @@ def tencent_quotes(codes):
                 "f133": num(parts[47]),
                 "f115": num(parts[57]),
                 "f9": num(parts[57]),
+                "lot": num(parts[60]) if len(parts) > 60 else None,
             }
         time.sleep(0.15)
     return out
+
+
+def fetch_board_lots(codes):
+    """腾讯行情第 60 项是每手股数。只补缓存里没有的代码，不改数据日的价格。"""
+    path = CACHE / "board-lots.json"
+    cached = {}
+    if path.exists():
+        cached = json.loads(path.read_text(encoding="utf-8"))
+    missing = [code for code in codes if cached.get(code) is None]
+    if missing:
+        s = session()
+        for i in range(0, len(missing), 40):
+            chunk = missing[i:i + 40]
+            query = ",".join(f"hk{code}" for code in chunk)
+            text = ""
+            last = None
+            for _ in range(3):
+                try:
+                    r = s.get(f"https://qt.gtimg.cn/q={query}", timeout=20)
+                    r.raise_for_status()
+                    text = r.content.decode("gbk", errors="ignore")
+                    break
+                except Exception as e:
+                    last = e
+                    time.sleep(0.5)
+            if not text:
+                raise RuntimeError(f"每手股数失败 {last}")
+            for line in text.split(";"):
+                if '"' not in line or "~" not in line:
+                    continue
+                parts = line.split('"')[1].split("~")
+                if len(parts) <= 60:
+                    continue
+                code = str(parts[2]).zfill(5)
+                lot = num(parts[60])
+                if lot:
+                    cached[code] = lot
+            time.sleep(0.15)
+        path.write_text(json.dumps(cached, ensure_ascii=False), encoding="utf-8")
+    return cached
 
 
 def universe():
@@ -593,6 +636,67 @@ NONRECUR_PARTS = (
     "汇兑亏损",
     "汇兑净",
 )
+
+
+OCF_CODE = "003999"
+CAPEX_CODES = ("005005", "005007")
+DIVIDEND_PAID_CODE = "007004"
+SHARE_ISSUE_CODE = "007005"
+CASH_CODES = {OCF_CODE, DIVIDEND_PAID_CODE, SHARE_ISSUE_CODE, *CAPEX_CODES}
+FINANCIAL_INDUSTRIES = ("银行", "保险", "其他金融")
+
+
+def fetch_cashflow(code):
+    path = CACHE / "cashflow" / f"{code}.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    rows = dc_rows(
+        "RPT_HKF10_FN_CASHFLOW_PC",
+        "REPORT_DATE,STD_ITEM_CODE,AMOUNT",
+        f'(SECUCODE="{code}.HK")(STD_ITEM_CODE in ("003999","005005","005007","007004","007005"))',
+        "REPORT_DATE",
+        "-1",
+        page_size=500,
+    )
+    kept = [row for row in rows if row.get("STD_ITEM_CODE") in CASH_CODES]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(kept, ensure_ascii=False), encoding="utf-8")
+    return kept
+
+
+def cashflow_flags(rows, mmdd):
+    """最近五个完整财年的自由现金流，以及报表覆盖年份的分红融资比。"""
+    years = {}
+    for row in rows or []:
+        day = ymd(row.get("REPORT_DATE"))
+        if not is_year_end(day, mmdd) or day > ASOF:
+            continue
+        code = row.get("STD_ITEM_CODE")
+        amount = num(row.get("AMOUNT"))
+        if amount is None or code not in CASH_CODES:
+            continue
+        bucket = years.setdefault(day, {})
+        if code == OCF_CODE:
+            bucket["ocf"] = amount
+        elif code in CAPEX_CODES:
+            bucket["capex"] = bucket.get("capex", 0.0) + abs(amount)
+        elif code == DIVIDEND_PAID_CODE:
+            bucket["div"] = bucket.get("div", 0.0) + abs(amount)
+        elif code == SHARE_ISSUE_CODE:
+            bucket["issue"] = bucket.get("issue", 0.0) + abs(amount)
+    dividends = 0.0
+    issued = 0.0
+    measured = []
+    for day in sorted(years):
+        bucket = years[day]
+        dividends += bucket.get("div", 0.0)
+        issued += bucket.get("issue", 0.0)
+        if "ocf" in bucket:
+            measured.append(bucket["ocf"] - bucket.get("capex", 0.0))
+    recent = measured[-5:]
+    fcf_negative = len(recent) == 5 and all(value < 0 for value in recent)
+    ratio = dividends / issued if issued > 0 else None
+    return fcf_negative, ratio
 
 
 def fetch_income(code, day):
@@ -961,9 +1065,17 @@ def build(code, quote, raw, rates):
         reasons.append("银行整类暂不纳入打分池")
     if gold_related(quote.get("f14"), profile.get("ORG_NAME"), industry):
         reasons.append("黄金相关，暂不纳入打分池")
+    lot = num(quote.get("lot"))
+    if price and lot and price * lot > LOT_MAX_HKD:
+        reasons.append("一手超过2万港元，暂不纳入打分池")
     ar_ratio = trade_receivable_ratio(industry, raw.get("debt_rows"), raw.get("income_rows"))
     if ar_ratio is not None and ar_ratio >= 0.50:
         reasons.append("应收账款达到年收入50%")
+    fcf_negative, div_fin_ratio = cashflow_flags(raw.get("cash_rows"), mmdd)
+    if industry not in FINANCIAL_INDUSTRIES and fcf_negative:
+        reasons.append("连续五年自由现金流为负")
+    if div_fin_ratio is not None and div_fin_ratio < 1:
+        reasons.append(f"历史分红融资比{div_fin_ratio:.2f}")
 
     return {
         "code": f"{code}.HK",
@@ -1149,6 +1261,9 @@ def write_xlsx(pool, rejected, book, rates, counts):
         "非金融公司的应收账款达到年收入 50% 的剔除。只算应收账款、贸易应收款和应收票据，流动和非流动相加。合同资产、长期应收、特许经营应收款不算。银行、保险、券商不套这条",
         "手动排除的代码先不进打分池，不是永久否决。敏华控股因利润和分红已明显下降先排除",
         "行业为黄金及贵金属，或名称含黄金、珠宝、六福的，这个阶段整类不进打分池。金价波动大，而且已经另有黄金仓位。周大福创建是综合企业，名称里没有这几个词，不按这条剔除。这不是永久否决",
+        "每手股数取腾讯行情。数据日收盘价乘每手股数超过 2 万港元的，这个阶段不进打分池。可投资金约 100 万港元，一手超过 2 万先不买。可投资金到 200 万港元再拿掉这条。这不是永久否决",
+        "历史分红融资比 = 现金流量表覆盖的完整财年里，已付现金股息合计 / 发行股份收到的现金合计。含首发、配股、增发，不含借款和发债。小于 1 不进打分池。发行股份现金为 0 的不按这条剔除。现金流量表没有首发那年的，分母里就没有那笔首发。这不是永久否决",
+        "自由现金流 = 经营现金净额 − 购建固定资产 − 购建无形资产及其他资产。最近五个完整财年每年都为负的不进打分池。凑不满五年的不按这条剔除。银行、保险、券商豁免。这不是永久否决",
         "资产负债率、有息负债率、股利支付率只作参考，不参与筛选也不打分。三年涨幅写在表里，只有达到 100% 才剔除",
         "资产负债率 = 最近一个完整财年的总负债 / 总资产",
         "有息负债率 = 贷款、债券、租赁负债，以及银行的存款、同业、回购和向央行借款，除以总资产。应付账款和保险合同负债不算",
@@ -1223,6 +1338,9 @@ def write_md(pool, book, rates, counts, scanned, rejected):
         "- 非金融公司的应收账款达到年收入 50% 的不进打分池。只算应收账款、贸易应收款和应收票据。合同资产、长期应收、特许经营应收款不算。银行、保险、券商不套这条",
         "- 分析后先拿出打分池的公司，写在脚本的手动排除里，不是永久黑名单。敏华控股因中期利润和分红已明显下降，先不进打分池",
         "- 黄金相关的这个阶段整类不进打分池：行业为黄金及贵金属，或公司名称含黄金、珠宝、六福。金矿和金店都算。金价波动大，而且已经另有黄金仓位。不是永久否决。周大福创建不按这条剔除",
+        "- 数据日收盘价乘每手股数超过 2 万港元的，这个阶段不进打分池。可投资金约 100 万港元。可投资金到 200 万港元再拿掉这条。不是永久否决",
+        "- 历史分红融资比小于 1 的不进打分池。分子是现金流量表里已付现金股息的合计，分母是发行股份收到的现金合计，含首发、配股、增发，不含借款和发债。报表覆盖不到首发那年的，分母里没有那笔首发。发行股份现金为 0 的不按这条剔除。不是永久否决",
+        "- 最近五个完整财年的自由现金流每年都为负的不进打分池。自由现金流 = 经营现金净额 − 购建固定资产 − 购建无形资产及其他资产。凑不满五年的不按这条剔除。银行、保险、券商豁免。不是永久否决",
         "",
         "国央企看最新一期股东：持股不低于 15%、并且不是中央结算代理人的名称里，出现国务院、国资委、财政部、中央汇金、中投、社保基金、人民政府、财政厅局，或央企集团、城投交投港务这类地方国有主体。",
         "",
@@ -1300,12 +1418,17 @@ def main():
     uni = universe()
     quotes = uni["rows"]
     print("universe", uni["counts"], "kept", len(quotes), flush=True)
+    lots = fetch_board_lots(sorted(quotes))
+    for code, quote in quotes.items():
+        quote["lot"] = lots.get(code)
+    print("lots", sum(1 for code in quotes if quotes[code].get("lot")), flush=True)
     def load(code):
         raw = fetch_raw(code)
         if not raw.get("error"):
             day = latest_report_day(raw)
             raw["debt_rows"] = fetch_debt(code, day)
             raw["income_rows"] = fetch_income(code, day)
+            raw["cash_rows"] = fetch_cashflow(code)
             raw["listing_date"] = fetch_listing(code)
         return raw
 
